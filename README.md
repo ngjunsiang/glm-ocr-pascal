@@ -6,19 +6,29 @@ Validated on a GeForce MX150 (GP108, 2 GB) under Arch Linux; everything here sho
 
 ## Measured results
 
-One A4 text page at 150 DPI (2851-token prompt), cold encode, on the validation machine:
+One A4 text page at 150 DPI, cold encode, on the validation machine:
 
 | Path | Encode | Generation | Total |
 |---|---|---|---|
+| **llama.cpp CUDA 12.9 (sm_61, FA off, encoder GPU / decoder CPU)** | **14.5–26.2 s** | 10–12 tok/s | page-dependent (encode dominates) |
 | Ollama, CPU-only | ~240 s (~12 tok/s) | 8–16 tok/s | 300–470 s |
 | **Ollama, MX150 (encoder on GPU, decoder on CPU)** | **53.6 s (53 tok/s, GPU 100%)** | 13.1 tok/s | **76 s** |
 | llama.cpp Vulkan (encoder on GPU, q4 decoder on CPU) | ~134 s (~21 tok/s) | ~4–6 tok/s | ~656 s |
 
+The llama.cpp CUDA row was measured 2026-10-28 (build recipe below): 5 sequential pages
+including two that trip GLM-OCR's repetition loops — zero errors, VRAM flat at 1458 MiB
+across every request, fully released on shutdown. Totals are not directly comparable
+across rows because pages differ in output length; encode is the apples-to-apples column.
+Generation runs ~10–12 tok/s here vs Ollama's 13.1 (FA-off scalar attention costs a
+little), but encode dominates cold-page time, so the custom build is the fastest known
+path on this hardware class. Raw records: `results/bench.jsonl`.
+
 Key facts behind the numbers:
 
 - **No custom build is needed for the GPU path.** Ollama ships two CUDA runners: the `cuda_v13` one dropped sm_61 and self-skips, but the bundled `cuda_v12` runner still carries sm_61 kernels and is picked automatically once a Pascal driver is present.
-- Ollama's automatic split puts the **vision encoder on the GPU and the 0.5 B decoder + KV cache on the CPU** — exactly what fits in 2 GB. (Full-model residency OOMs: the encode graph alone needs a ~677 MB activation buffer.)
-- Generate-side speed is CPU-bound and unchanged; the win is the encoder, which dominates cold-page time.
+- Ollama's automatic split puts the **vision encoder on the GPU and the 0.5 B decoder + KV cache on the CPU** — exactly what fits in 2 GB. (Full-model residency OOMs: the encode graph alone needs a ~677 MB activation buffer at 150 DPI.)
+- Generate-side speed is CPU-bound and nearly unchanged; the win is the encoder, which dominates cold-page time.
+- **But Ollama's CUDA mode is crash-fragile on this stack**: `OLLAMA_FLASH_ATTENTION=1` drives sm_61 flash-attention kernels that fault (see journal `launch_fattn` backtraces), and a faulted request can strand VRAM so subsequent cold loads die with `cuMemCreate` OOM until the service restarts. The llama.cpp build below runs with flash-attention **off** and survived a multi-page stress batch without a single fault — that reliability, plus the 2× encode, is why it outranks Ollama despite the slower decoder.
 
 ## Requirements
 
@@ -99,6 +109,65 @@ Use a page that hasn't been sent before: unchanged images are KV-cache hits and 
 
 - `scripts/extract_gguf_blobs.py` — copy the LLM and mmproj GGUFs out of `~/.ollama/models` into `models/`
 - `scripts/quantize_llm.sh` — re-quantize the F16 blob (e.g. `q4_K_M`, 524 MB) — needed only for full-GPU-residency experiments
+
+## llama.cpp alternative (CUDA 12.9, sm_61 — fastest custom path)
+
+Measured 2026-10-28: encode 14.5–26.2 s/page, 10–12 tok/s generation, zero faults over a
+5-page batch with VRAM flat at 1458 MiB. Build prerequisites are the reason this path is
+rarely documented — on a current Arch box (gcc 16, glibc 2.42) three hurdles need clearing:
+
+1. **Archived CUDA 12.9 toolkit** (CUDA ≥ 13 dropped sm_61). The `.run` installer is
+   broken headless on this stack: its stub re-execs itself through `xterm` and dies on a
+   missing bitmap font. Run it under a pseudo-TTY with a libxml2 soname shim (Arch's
+   libxml2 2.14+ no longer provides `libxml2.so.2`) and `--override` for the gcc check:
+
+   ```bash
+   mkdir -p compat && ln -sf /usr/lib/libxml2.so.16 compat/libxml2.so.2
+   script -qec 'env TMPDIR=$PWD LD_LIBRARY_PATH=$PWD/compat \
+     ./cuda_12.9.1_linux.run --silent --override --toolkit \
+     --toolkitpath=$HOME/cuda-12.9 --no-opengl-libs --no-man-page' /dev/null
+   ```
+
+2. **gcc ≤ 14 as host compiler** — gcc 16's libstdc++ headers break under nvcc's EDG
+   frontend even with `-allow-unsupported-compiler`. Extract the archived `gcc14` +
+   `gcc14-libs` packages (Arch Linux Archive keeps them) into a private prefix and make
+   plain `gcc`/`g++` resolve to 14.3.1:
+
+   ```bash
+   mkdir -p ~/gcc14-root && cd ~/gcc14-root
+   tar --zstd -xf gcc14-*.pkg.tar.zst && tar --zstd -xf gcc14-libs-*.pkg.tar.zst
+   ln -sf gcc-14 usr/bin/gcc && ln -sf g++-14 usr/bin/g++
+   export PATH=$HOME/gcc14-root/usr/bin:$PATH GCC_EXEC_PREFIX=$HOME/gcc14-root/usr/lib/gcc/
+   ```
+
+3. **glibc 2.42 compatibility patch** — 2.42 declares cospi/sinpi/tanpi/rsqrt/acosh/…
+   families with `noexcept (true)` while CUDA 12.9's `crt/math_functions.h` redeclares
+   them without, so host compilation fails. Patch: preprocess `<math.h>` with gcc, collect
+   every function declared `noexcept (true)`, and add the same specifier to the matching
+   `extern __DEVICE_FUNCTIONS_DECL__ ...` / `__func__(...)` declarations in
+   `$HOME/cuda-12.9/targets/x86_64-linux/include/crt/math_functions.h` (~143 declarations).
+   (The bench-measured build carries this patch; keep a pristine copy of the header first.)
+
+Then configure, build, and serve with the encoder-only split:
+
+```bash
+cmake -S third_party/llama.cpp -B build-cuda -DGGML_CUDA=ON -DGGML_VULKAN=OFF \
+  -DCMAKE_CUDA_ARCHITECTURES=61 -DCMAKE_CUDA_COMPILER=$HOME/cuda-12.9/bin/nvcc \
+  -DCMAKE_C_COMPILER=$HOME/gcc14-root/usr/bin/gcc-14 \
+  -DCMAKE_CXX_COMPILER=$HOME/gcc14-root/usr/bin/g++-14 \
+  -DCMAKE_BUILD_RPATH=$HOME/cuda-12.9/lib64 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cuda --target llama-server -j4
+
+LD_LIBRARY_PATH=$HOME/cuda-12.9/lib64 ./build-cuda/bin/llama-server \
+  -m models/glm-ocr-q8_0.gguf -mm models/glm-ocr-mmproj-f16.gguf \
+  -c 16384 -ngl 0 --port 8081
+```
+
+`-ngl 0` keeps the decoder + KV in RAM while the mmproj projector rides the MX150
+(~1.3–1.5 GiB of 2 GB — same budget math as the Ollama split). Flash-attention stays
+**off** (llama.cpp's default here): it is the sm_61 fault source, and quantized KV
+would re-require it. Point `scripts/bench_page.py --backend llama` at port 8081 to
+reproduce the numbers.
 
 ## llama.cpp alternative (Vulkan)
 
