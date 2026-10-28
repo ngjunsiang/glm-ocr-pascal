@@ -173,8 +173,15 @@ cmake --build build-cuda --target llama-server -j4
 
 LD_LIBRARY_PATH=$HOME/cuda-12.9/lib64 ./build-cuda/bin/llama-server \
   -m models/glm-ocr-q8_0.gguf -mm models/glm-ocr-mmproj-f16.gguf \
-  -c 16384 -ngl 0 --port 8081
+  -c 16384 -ngl 0 --port 8081 \
+  --chat-template '{% for message in messages %}{{ message.content }}{% endfor %}'
 ```
+
+The `--chat-template` flag is **required**: the ollama-sourced GGUF carries no
+`tokenizer.chat_template`, so llama.cpp's default ChatML framing derails this
+completion-style model into template-token loops (verified 2026-10-28; the pass-through
+template above fixed all 45 affected pages in a 52-page sweep — see the caveat above
+and [llama.cpp#31298](https://github.com/ggml-org/llama.cpp/issues/31298)).
 
 `-ngl 0` keeps the decoder + KV in RAM while the mmproj projector rides the MX150
 (~1.3–1.5 GiB of 2 GB — same budget math as the Ollama split). Flash-attention stays
