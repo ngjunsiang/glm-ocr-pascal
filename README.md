@@ -112,6 +112,19 @@ Use a page that hasn't been sent before: unchanged images are KV-cache hits and 
 
 ## llama.cpp alternative (CUDA 12.9, sm_61 — fastest custom path)
 
+> **⚠️ Transcription-quality caveat (2026-10-28).** Bench encode/decode timing below is
+> real, but when this llama-server transcribed a 52-page failed-page sweep at 150 DPI,
+> 45 of 52 outputs were `<|im_start|>assistant` template-token repetition loops
+> (the rest read fine — dense-text pages and some specimen captions). The same pages
+> transcribe correctly through Ollama's runner, so the defect is in the llama.cpp
+> serving path for this GGUF (chat-template / vision-input handling), not in the model.
+> **Until that is diagnosed (--jinja template handling, image-size dependence), use the
+> Ollama path for transcription and treat this build as timing-only.** Nothing was
+> damaged: a verification layer rejected every looped transcription before any PDF was
+> touched. Raw records: `~/ngjunsiang/OCR_working/ocr_state/repair/`.
+
+## llama.cpp alternative (CUDA 12.9, sm_61 — fastest custom path)
+
 Measured 2026-10-28: encode 14.5–26.2 s/page, 10–12 tok/s generation, zero faults over a
 5-page batch with VRAM flat at 1458 MiB. Build prerequisites are the reason this path is
 rarely documented — on a current Arch box (gcc 16, glibc 2.42) three hurdles need clearing:
