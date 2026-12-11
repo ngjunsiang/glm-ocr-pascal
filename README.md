@@ -79,10 +79,10 @@ Environment=OLLAMA_CONTEXT_LENGTH=16384
 Environment=OLLAMA_NUM_PARALLEL=1
 Environment=OLLAMA_FLASH_ATTENTION=1
 Environment=OLLAMA_KV_CACHE_TYPE=q8_0
-Environment=OLLAMA_KEEP_ALIVE=10m
+Environment=OLLAMA_KEEP_ALIVE=5m
 ```
 
-`OLLAMA_CONTEXT_LENGTH=16384` is **required**: the default 4096 is smaller than a page image (~2851 tokens), and every request dies with an HTTP 500. `NUM_PARALLEL=1` keeps a single model resident; `KEEP_ALIVE=10m` unloads it 10 minutes after the last request, so idle cost drops back to ~nothing (while warm: ~2.3 GB RAM + ~1.8 GB VRAM).
+`OLLAMA_CONTEXT_LENGTH=16384` is **required**: the default 4096 is smaller than a page image (~2851 tokens), and every request dies with an HTTP 500. `NUM_PARALLEL=1` keeps a single model resident; `KEEP_ALIVE=5m` (upstream default; was 10m until 2026-12-11) unloads it 5 minutes after the last request, so idle cost drops back to ~nothing (while warm: ~2.3 GB RAM + ~1.8 GB VRAM). Minute-cadence dispatcher drains keep it warm throughout regardless — to free it immediately, send a request with `keep_alive: 0`.
 
 ## Usage
 
